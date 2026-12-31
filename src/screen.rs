@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::condition::{Condition, clock_time};
+use crate::condition::{Condition, clock_time, round_time};
 use crate::search::{Budget, Mark, Phase, Row, State};
 
 /// The narrowest width that the block is made for.
@@ -46,6 +46,11 @@ pub struct View {
     /// The width of the longest label that a row can get later, so that the columns stay
     /// where they are when a row is added.
     pub reserve: usize,
+    /// How long a run takes and what the search needs at the least, when that is more than
+    /// it has.
+    pub too_short: Option<(Duration, Duration)>,
+    /// The search is over, and the answer follows below.
+    pub finished: bool,
 }
 
 /// The longest label of the rows that the closer look can add for the conditions of a state.
@@ -98,6 +103,8 @@ impl View {
             rounds,
             elapsed: state.elapsed,
             reserve: longest_later_label(state),
+            too_short: state.too_short(),
+            finished: false,
         }
     }
 }
@@ -260,9 +267,13 @@ pub fn draw(
 
     lines.push(line(String::new(), 0));
     let any_other = view.rows.iter().any(|r| r.marks.contains(&Mark::Other));
-    let mut legend = ". passed  F failed  s too slow  | running".to_string();
+    let mut legend = ". passed  F failed".to_string();
     if any_other {
-        legend = ". passed  F failed  f failed without the text  s too slow  | running".to_string();
+        legend.push_str("  f failed without the text");
+    }
+    legend.push_str("  s too slow");
+    if !view.finished {
+        legend.push_str("  | running");
     }
     let legend = cut(&legend, width - 1);
     lines.push(line(paint(color, "2", &legend), legend.len()));
@@ -276,7 +287,7 @@ pub fn draw(
 /// The rows that fit: the plain one, the one that runs, those with failures, then the rest.
 /// A `None` stands for a row that is left out.
 fn rows_to_show(view: &View, height: usize) -> Vec<Option<usize>> {
-    let fixed = 7;
+    let fixed = if view.too_short.is_some() { 9 } else { 7 };
     let room = height.saturating_sub(fixed).max(4);
     let total = view.rows.len();
     if total <= room {
@@ -305,6 +316,9 @@ fn rows_to_show(view: &View, height: usize) -> Vec<Option<usize>> {
 
 fn footer(view: &View, real_elapsed: Duration) -> Vec<String> {
     let elapsed = clock_time(real_elapsed);
+    if view.finished {
+        return vec![format!("Finished after {elapsed}.")];
+    }
     let phase = match (view.mode, view.phase) {
         (Mode::With, _) => "Running it again and again under the conditions above.".to_string(),
         (_, Phase::Plain) => "First it runs as it is, to see that it can pass.".to_string(),
@@ -334,7 +348,28 @@ fn footer(view: &View, real_elapsed: Duration) -> Vec<String> {
             )
         }
     };
-    vec![phase, time]
+    let mut lines = vec![phase, time];
+    if let Some((run, needs)) = view.too_short
+        && view.phase != Phase::Narrowing
+    {
+        lines.extend(too_short_lines(run, needs));
+    }
+    lines
+}
+
+/// Two lines that say that the search has too little time, and what to do.
+pub fn too_short_lines(run: Duration, needs: Duration) -> [String; 2] {
+    [
+        format!(
+            "A run takes {}. Finding a cause takes at least {}.",
+            clock_time(run),
+            clock_time(needs)
+        ),
+        format!(
+            "Give it more time (--for {}) or fewer conditions (--try).",
+            round_time(needs * 2)
+        ),
+    ]
 }
 
 /// The size of the terminal on standard error, in columns and rows.
@@ -476,6 +511,7 @@ impl Block {
     pub fn finish(mut self, mut view: View) {
         self.stop();
         view.running = None;
+        view.finished = true;
         self.shared.inner.lock().unwrap().view = view;
         self.shared.redraw();
     }
@@ -542,6 +578,8 @@ mod tests {
             rounds: 2,
             elapsed: Duration::from_secs(72),
             reserve: 0,
+            too_short: None,
+            finished: false,
         }
     }
 
@@ -607,6 +645,43 @@ mod tests {
     }
 
     #[test]
+    fn a_search_with_too_little_time_says_so_under_the_block_at_any_width() {
+        let mut v = view();
+        v.too_short = Some((Duration::from_secs(130), Duration::from_secs(7540)));
+        for width in [MIN_WIDTH, 100] {
+            let lines = text(&draw(&v, Duration::from_secs(9), width, 40, 0, false));
+            let end = &lines[lines.len() - 2..];
+            assert_eq!(
+                end,
+                [
+                    "A run takes 2m 10s. Finding a cause takes at least 2h 05m.",
+                    "Give it more time (--for 5h) or fewer conditions (--try).",
+                ]
+            );
+        }
+        v.phase = Phase::Narrowing;
+        let lines = text(&draw(&v, Duration::from_secs(9), 100, 40, 0, false));
+        assert!(!lines.iter().any(|l| l.contains("at least")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_finished_block_leaves_the_rest_to_the_answer() {
+        let mut v = view();
+        v.running = None;
+        v.finished = true;
+        v.too_short = Some((Duration::from_secs(130), Duration::from_secs(7540)));
+        let lines = text(&draw(&v, Duration::from_secs(72), 80, 40, 0, false));
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "",
+                ". passed  F failed  s too slow",
+                "Finished after 1m 12s."
+            ]
+        );
+    }
+
+    #[test]
     fn the_columns_stay_when_a_longer_row_is_added_later() {
         let state = |rows: Vec<Row>| State {
             rows,
@@ -614,6 +689,7 @@ mod tests {
             elapsed: Duration::ZERO,
             budget: Budget::Time(Duration::from_secs(60)),
             phase: Phase::Rounds,
+            needs: None,
         };
         let conditions = |names: &[&str]| -> Vec<Row> {
             let mut rows = vec![Row::plain()];

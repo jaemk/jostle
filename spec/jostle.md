@@ -89,6 +89,11 @@ given. Without a finding it goes on until the time is over: `--for TIME`, 5 minu
 `--times N` gives the number of runs of each condition instead. The chance that the answer names (`about
 1 in 110 by luck`) is the result of the test times the number of conditions.
 
+A condition that fails every time is found after 4 or 5 rounds at the earliest. When the plain runs show
+that this takes longer than the search has, jostle says so at once, with the time that it needs and what
+to do: `A run takes 2m 10s. Finding a cause takes at least 2h 05m.` and `Give it more time (--for 5h) or
+fewer conditions (--try).` The answer repeats it.
+
 ### JOSTLE-9
 A found condition that has a strength is then looked at more closely, within as much time again as the
 search took, and at least 30 seconds:
@@ -114,6 +119,10 @@ The answer is one of these, in words, with the counts behind it:
   one kind of call that is enough, if there is one, and else the value that failed most often
 - it fails now and then whatever the condition: the rate, over how many runs, and that no condition made
   a difference
+- it fails now and then, and less often when it is slowed down: the same, and the failures of all runs under
+  `cpu`, `cores`, `busy`, `disk`, `net`, `threads`, and `together` against those of the others, when Fisher's
+  test gives p below 0.02. A test that reads something before it is there fails like that, and no condition
+  can make it fail more often
 - it never failed: how many runs of what, and what to try next (`--for`, more specific command, or that
   conditions were left out)
 - it always fails, or can't be started
@@ -129,7 +138,8 @@ On a terminal the search is one block that is drawn again in place: a line for e
 (`20% of one CPU`), with a mark for each run (a dot for passed, `F` for failed, `s` for too slow, and one
 that shows the run that is under way), and `5 of 8 failed`. Under it are how long it has run and what is
 left. Marks that do not fit are summed up at the front. It works from 60 columns, follows a change of
-width, and leaves the terminal as it was, also after Ctrl-C and a panic.
+width, and leaves the terminal as it was, also after Ctrl-C and a panic. At the end the block stays, with
+the time it took under it, and the answer follows after an empty line.
 
 ### JOSTLE-13
 Elsewhere (a file, a pipe, CI) it prints one line when a round is over, and the same answer. Color is

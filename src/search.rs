@@ -171,6 +171,9 @@ pub struct State {
     pub elapsed: Duration,
     pub budget: Budget,
     pub phase: Phase,
+    /// The least time in which a search like this one can find a cause: what is known of how
+    /// long the runs take, times the rounds that it takes at the least.
+    pub needs: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,6 +184,19 @@ pub struct Counts {
     pub slow: usize,
     pub other: usize,
 }
+
+/// The runs under conditions that slow the command down, and the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quick {
+    pub slowed_failed: usize,
+    pub slowed_runs: usize,
+    pub other_failed: usize,
+    pub other_runs: usize,
+    pub p: f64,
+}
+
+/// Below this chance of luck, the answer says that it fails less often when it is slowed down.
+const QUICK_P: f64 = 0.02;
 
 impl State {
     pub fn counts(&self, row: usize) -> Counts {
@@ -195,6 +211,47 @@ impl State {
             }
         }
         c
+    }
+
+    /// How long a plain run takes and what the search needs, when that is more than it has.
+    pub fn too_short(&self) -> Option<(Duration, Duration)> {
+        let (Budget::Time(has), Some(needs)) = (self.budget, self.needs) else {
+            return None;
+        };
+        (needs > has).then(|| (median(&mut self.times(0)).unwrap_or_default(), needs))
+    }
+
+    /// Whether it failed less often under the conditions that slow it down, all together, than
+    /// in its other runs. A program that goes on before something is ready fails like that.
+    pub fn fails_when_quick(&self) -> Option<Quick> {
+        let mut quick = Quick::default();
+        for (r, row) in self.rows.iter().enumerate() {
+            let c = self.counts(r);
+            let runs = c.passed + c.failed;
+            if row.conditions.iter().any(Condition::slows) {
+                quick.slowed_failed += c.failed;
+                quick.slowed_runs += runs;
+            } else {
+                quick.other_failed += c.failed;
+                quick.other_runs += runs;
+            }
+        }
+        quick.p = fisher_greater(
+            quick.other_failed as u64,
+            (quick.other_runs - quick.other_failed) as u64,
+            quick.slowed_failed as u64,
+            (quick.slowed_runs - quick.slowed_failed) as u64,
+        );
+        (quick.p < QUICK_P).then_some(quick)
+    }
+
+    /// The times of the runs of a row that were not stopped, in the order that they ran.
+    fn times(&self, row: usize) -> Vec<Duration> {
+        self.records
+            .iter()
+            .filter(|r| r.row == row && r.mark != Mark::Slow)
+            .map(|r| r.time)
+            .collect()
     }
 
     pub fn marks(&self, row: usize) -> Vec<Mark> {
@@ -363,6 +420,7 @@ impl<'a, 'b> Search<'a, 'b> {
                 elapsed: Duration::ZERO,
                 budget,
                 phase: Phase::Plain,
+                needs: None,
             },
             interrupted: false,
             search_end: None,
@@ -496,7 +554,7 @@ impl<'a, 'b> Search<'a, 'b> {
     /// How long a run of the row is expected to take.
     fn estimate(&self, row: usize) -> Duration {
         // The median: the first run of a test program can include a build.
-        let typical = |row: usize| -> Option<Duration> { median(&mut self.times(row)) };
+        let typical = |row: usize| -> Option<Duration> { median(&mut self.state.times(row)) };
         typical(row).unwrap_or_else(|| {
             typical(0)
                 .unwrap_or_default()
@@ -504,20 +562,32 @@ impl<'a, 'b> Search<'a, 'b> {
         })
     }
 
-    /// The times of the runs of a row that were not stopped, in the order that they ran.
-    fn times(&self, row: usize) -> Vec<Duration> {
-        self.state
-            .records
-            .iter()
-            .filter(|r| r.row == row && r.mark != Mark::Slow)
-            .map(|r| r.time)
-            .collect()
+    /// Whether the search has not had the least rounds yet, so that it can still learn how long
+    /// they take.
+    fn early(&self) -> bool {
+        let tried = self.tried();
+        let timed = matches!(self.state.budget, Budget::Time(_));
+        timed
+            && tried > 0
+            && self.state.phase != Phase::Narrowing
+            && self.state.records.len() <= FIRST_PLAIN + least_rounds(tried) * (tried + 1)
+    }
+
+    /// The least time that the search needs, from the start. A condition that has not run yet
+    /// counts as long as a plain run, as it can turn out to be no slower.
+    fn needs(&self) -> Option<Duration> {
+        let plain = median(&mut self.state.times(0))?;
+        let round: Duration = (1..=self.tried())
+            .map(|row| median(&mut self.state.times(row)).unwrap_or(plain))
+            .sum::<Duration>()
+            + plain;
+        Some(plain * FIRST_PLAIN as u32 + round * least_rounds(self.tried()) as u32)
     }
 
     /// The slowest plain run, without the first when that took more than three times as long
     /// as the next slowest.
     fn slowest_plain(&self) -> Option<Duration> {
-        let times = self.times(0);
+        let times = self.state.times(0);
         let (first, rest) = times.split_first()?;
         let next = rest.iter().max().copied();
         match next {
@@ -574,6 +644,9 @@ impl<'a, 'b> Search<'a, 'b> {
             file,
         });
         self.tick();
+        if self.early() {
+            self.state.needs = self.needs();
+        }
         let record = self.state.records.last().expect("just pushed").clone();
         self.env.observer.run_finished(&self.state, &record);
         Ok(Some(mark))
@@ -770,6 +843,19 @@ pub fn is_look_round(round: usize) -> bool {
     look == round
 }
 
+/// The rounds after which a condition that fails every time can be found, when no plain run
+/// fails.
+fn least_rounds(tried: usize) -> usize {
+    let threshold = SIGNIFICANCE / tried as f64;
+    (MIN_FAILURES..)
+        .filter(|rounds| is_look_round(*rounds))
+        .find(|rounds| {
+            let plain = rounds + FIRST_PLAIN;
+            fisher_greater(*rounds as u64, 0, 0, plain as u64) < threshold
+        })
+        .expect("more rounds make the chance smaller")
+}
+
 /// The middle one of the times, the mean of the two middle ones when there is an even number.
 fn median(times: &mut [Duration]) -> Option<Duration> {
     times.sort();
@@ -962,7 +1048,14 @@ mod tests {
             saved_in: None,
             for_text: "--for 5m".to_string(),
         };
-        crate::report::render(o, &ctx, &crate::report::Style { color: false })
+        crate::report::render(
+            o,
+            &ctx,
+            &crate::report::Style {
+                color: false,
+                width: crate::report::LINE_WIDTH,
+            },
+        )
     }
 
     #[test]
@@ -1046,6 +1139,38 @@ mod tests {
         let (o, _) = go(&p, 1.0, |_, r| r < 0.25);
         assert_eq!(o.verdict, Verdict::Flaky);
         assert!(o.state.any_failed());
+    }
+
+    #[test]
+    fn a_program_that_fails_only_when_it_is_quick_is_told_so() {
+        let p = params(Budget::Times(12), &["cpu", "busy", "threads", "zone"]);
+        let slowed = |c: &[Condition]| c.iter().any(Condition::slows);
+        let (o, _) = go(&p, 1.0, |c, r| !slowed(c) && r < 0.3);
+        assert_eq!(o.verdict, Verdict::Flaky);
+        let quick = o
+            .state
+            .fails_when_quick()
+            .expect("36 slowed runs without a failure");
+        assert_eq!((quick.slowed_failed, quick.slowed_runs), (0, 36));
+        assert_eq!(quick.other_runs, 3 + 12 + 12);
+        let text = answer_text(&o);
+        assert!(
+            text.contains(&format!(
+                "It failed less often when it was slowed down: 0 of 36 runs, against {} of 27",
+                quick.other_failed
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("no condition made a difference"), "{text}");
+        assert!(!text.contains("The cause is something"), "{text}");
+    }
+
+    #[test]
+    fn a_program_that_fails_at_random_is_not_said_to_fail_when_it_is_quick() {
+        let p = params(Budget::Times(12), &["cpu", "busy", "threads", "zone"]);
+        let (o, _) = go(&p, 1.0, |_, r| r < 0.3);
+        assert_eq!(o.state.fails_when_quick(), None);
+        assert!(!answer_text(&o).contains("slowed down"));
     }
 
     #[test]
@@ -1461,6 +1586,42 @@ mod tests {
             s.state.records.push(timed(0, i + 1, *t));
         }
         f(&mut s);
+    }
+
+    #[test]
+    fn a_condition_that_always_fails_is_found_after_the_least_rounds() {
+        assert_eq!(least_rounds(1), 4);
+        assert_eq!(least_rounds(10), 5);
+        let names = ["cpu", "cores", "busy", "disk", "net", "threads", "zone"];
+        let mut p = params(minutes(60), &names);
+        p.narrow = false;
+        let (o, _) = go(&p, 1.0, |c, _| c.contains(&Condition::Cpu(20)));
+        assert_eq!(o.rounds, least_rounds(names.len()));
+    }
+
+    #[test]
+    fn a_search_that_is_too_short_to_find_anything_says_what_it_needs() {
+        // Each run takes 60 s: 3 plain ones, and 4 rounds of 2 conditions and a plain run.
+        let p = params(minutes(5), &["disk", "zone"]);
+        let (o, _) = go(&p, 60.0, |_, _| false);
+        let needs = Duration::from_secs(60 * (3 + 3 * least_rounds(2) as u64));
+        assert_eq!(o.state.too_short(), Some((Duration::from_secs(60), needs)));
+        let text = answer_text(&o);
+        assert!(
+            text.contains(
+                "That was too short. A run takes 1m 00s, and finding a cause takes at least"
+            ),
+            "{text}"
+        );
+        // With enough time nothing is said.
+        let p = params(minutes(60), &["disk", "zone"]);
+        let (o, _) = go(&p, 60.0, |_, _| false);
+        assert_eq!(o.state.too_short(), None);
+        assert!(!answer_text(&o).contains("too short"));
+        // Nor with a number of runs, or for `--with`.
+        let p = params(Budget::Times(3), &["disk", "zone"]);
+        let (o, _) = go(&p, 60.0, |_, _| false);
+        assert_eq!(o.state.too_short(), None);
     }
 
     #[test]

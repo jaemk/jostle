@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::condition::{civil_from_days, clock_time};
-use crate::screen::{Block, Mode, View};
+use crate::screen::{Block, Mode, View, too_short_lines};
 use crate::search::{Mark, Observer, Phase, Record, Row, State};
 
 /// The directory that holds the outputs of the searches, one directory for each.
@@ -204,6 +204,8 @@ impl Watch {
         let view = self.view(state);
         if let Some(block) = self.block.take() {
             block.finish(view);
+            // Between the block and the answer.
+            self.line("");
         }
     }
 
@@ -218,8 +220,19 @@ impl Observer for Watch {
     }
 
     fn phase(&mut self, state: &State) {
-        if matches!(self.display, Display::Lines) && state.phase == Phase::Narrowing {
-            self.line("found one; trying other values of it to see how sure it is");
+        if matches!(self.display, Display::Lines) {
+            match state.phase {
+                Phase::Narrowing => {
+                    self.line("found one; trying other values of it to see how sure it is");
+                }
+                // The plain runs are over, so it is known how long a run takes.
+                Phase::Rounds => {
+                    if let Some((run, needs)) = state.too_short() {
+                        self.line(&too_short_lines(run, needs).join(" "));
+                    }
+                }
+                Phase::Plain => {}
+            }
         }
         self.show(state);
     }
@@ -397,6 +410,7 @@ mod tests {
             elapsed: Duration::from_secs(75),
             budget: Budget::Time(Duration::from_secs(300)),
             phase: Phase::Rounds,
+            needs: None,
         };
         assert_eq!(
             round_line(&state, 2),

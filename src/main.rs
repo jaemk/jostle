@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use jostle::available::{self, Status};
-use jostle::condition::{Condition, Kind, parse_time};
+use jostle::condition::{Condition, Kind, parse_time, round_time};
 use jostle::json;
 use jostle::report::{self, Context, Style};
 use jostle::rng::Rng;
@@ -325,7 +325,8 @@ fn answer(
     color: bool,
 ) -> Result<(), String> {
     let for_text = match outcome.state.budget {
-        Budget::Time(t) => longer_search(t),
+        // Three times as long as this one, and at least twice what a finding needs.
+        Budget::Time(t) => round_time((t * 3).max(outcome.state.needs.unwrap_or_default() * 2)),
         Budget::Times(_) => "15m".to_string(),
     };
     let ctx = Context {
@@ -343,22 +344,18 @@ fn answer(
         ));
         return Ok(());
     }
-    let mut text = report::render(outcome, &ctx, &Style { color });
+    let width = match screen::terminal_size() {
+        Some((columns, _)) if std::io::stdout().is_terminal() => {
+            columns.clamp(screen::MIN_WIDTH, report::LINE_WIDTH)
+        }
+        _ => report::LINE_WIDTH,
+    };
+    let mut text = report::render(outcome, &ctx, &Style { color, width });
     if cli.until_fail {
         text.push_str(&first_failure_output(outcome));
     }
     print_text(&text);
     Ok(())
-}
-
-/// Three times as long a search as this one, in minutes or seconds.
-fn longer_search(time: Duration) -> String {
-    let secs = (time.as_secs() * 3).max(60);
-    if secs.is_multiple_of(60) {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
-    }
 }
 
 /// `--until-fail`: the output of the failing run in full, from the file that holds it.

@@ -6,15 +6,19 @@ use std::path::PathBuf;
 use crate::condition::{Condition, clock_time, words_time};
 use crate::failure::{self, Group};
 use crate::run::Exit;
-use crate::search::{Counts, Finding, Mark, Narrowing, Outcome, Verdict};
+use crate::search::{Counts, Finding, Mark, Narrowing, Outcome, Quick, Verdict};
 
 /// How many lines of the most frequent failure are shown.
 const SHOWN_LINES: usize = 20;
-/// Output lines are cut to this many characters.
-const LINE_WIDTH: usize = 110;
+/// Output lines are cut to this many characters where the answer does not go to a terminal.
+pub const LINE_WIDTH: usize = 110;
+/// The width for texts of any length.
+const TEXT_WIDTH: usize = 80;
 
 pub struct Style {
     pub color: bool,
+    /// The columns that the answer has.
+    pub width: usize,
 }
 
 impl Style {
@@ -332,16 +336,21 @@ fn failure_detail(out: &mut String, outcome: &Outcome, ctx: &Context, style: &St
         exit.describe()
     );
     for line in failure::tail(output, SHOWN_LINES) {
-        let _ = writeln!(out, "  {}", style.dim(&cut_line(&line)));
+        let _ = writeln!(out, "  {}", style.dim(&cut_line(&line, style.width - 2)));
     }
     if let Some(file) = file {
         let _ = writeln!(out, "One of them in full: {}", file.display());
     }
-    other_groups(out, &groups[1..], &failures);
+    other_groups(out, &groups[1..], &failures, style);
     other_failures(out, outcome, ctx);
 }
 
-fn other_groups(out: &mut String, groups: &[Group], failures: &[(&Exit, &str, Option<&PathBuf>)]) {
+fn other_groups(
+    out: &mut String,
+    groups: &[Group],
+    failures: &[(&Exit, &str, Option<&PathBuf>)],
+    style: &Style,
+) {
     if groups.is_empty() {
         return;
     }
@@ -350,13 +359,10 @@ fn other_groups(out: &mut String, groups: &[Group], failures: &[(&Exit, &str, Op
         let (exit, output, file) = failures[g.first];
         let lines = failure::tail(output, 5);
         let first = lines.first().map_or("(no output)", |l| l.trim());
-        let _ = writeln!(
-            out,
-            "  {}x  {}  ({})",
-            g.count,
-            cut_line(first),
-            exit.short()
-        );
+        let (count, exit) = (g.count, exit.short());
+        let around = format!("  {count}x    ({exit})").len();
+        let first = cut_line(first, style.width - around);
+        let _ = writeln!(out, "  {count}x  {first}  ({exit})");
         if let Some(file) = file {
             let _ = writeln!(out, "      {}", file.display());
         }
@@ -379,11 +385,11 @@ fn other_failures(out: &mut String, outcome: &Outcome, ctx: &Context) {
     }
 }
 
-fn cut_line(line: &str) -> String {
-    if line.chars().count() <= LINE_WIDTH {
+fn cut_line(line: &str, room: usize) -> String {
+    if line.chars().count() <= room {
         line.to_string()
     } else {
-        let kept: String = line.chars().take(LINE_WIDTH - 3).collect();
+        let kept: String = line.chars().take(room - 3).collect();
         format!("{kept}...")
     }
 }
@@ -410,10 +416,15 @@ fn table(out: &mut String, outcome: &Outcome, style: &Style) {
 fn flaky(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
     let state = &outcome.state;
     let (failed, runs) = totals(outcome);
+    let quick = state.fails_when_quick();
     let _ = writeln!(
         out,
         "{}",
-        style.bold("It fails now and then, and no condition made a difference.")
+        style.bold(if quick.is_some() {
+            "It fails now and then, and less often when it is slowed down."
+        } else {
+            "It fails now and then, and no condition made a difference."
+        })
     );
     out.push('\n');
     let _ = writeln!(
@@ -427,21 +438,56 @@ fn flaky(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
     out.push('\n');
     table(out, outcome, style);
     out.push('\n');
-    out.push_str(
-        "The cause is something that these conditions do not change, or that needs more runs\nto show. To look further:\n",
+    if let Some(q) = quick {
+        fails_when_quick(out, &q);
+    } else if !too_short(out, outcome) {
+        out.push_str(
+            "The cause is something that these conditions do not change, or that needs more runs\nto show.\n",
+        );
+    }
+    let command = after_options(ctx.command);
+    let _ = writeln!(
+        out,
+        "To search longer:\n  jostle --for {} {command}",
+        ctx.for_text
     );
     let _ = writeln!(
         out,
-        "  jostle --for {} {}   (a longer search)",
-        longer(ctx),
-        after_options(ctx.command)
-    );
-    let _ = writeln!(
-        out,
-        "  jostle --until-fail {}   (stop at the first failure and show it)",
-        after_options(ctx.command)
+        "To stop at the first failure and see all of it:\n  jostle --until-fail {command}"
     );
     failure_detail(out, outcome, ctx, style);
+}
+
+fn fails_when_quick(out: &mut String, q: &Quick) {
+    let text = format!(
+        "It failed less often when it was slowed down: {} of {}, against {} of {} otherwise \
+         ({} by luck). Something in it may go on before another part is ready. A slower run \
+         gives that part more time.",
+        q.slowed_failed,
+        plural(q.slowed_runs, "run", "runs"),
+        q.other_failed,
+        q.other_runs,
+        chance(q.p),
+    );
+    for line in wrap(&text, TEXT_WIDTH) {
+        let _ = writeln!(out, "{line}");
+    }
+    out.push('\n');
+}
+
+/// Says that the search had too little time to find anything, when it did.
+fn too_short(out: &mut String, outcome: &Outcome) -> bool {
+    let Some((run, needs)) = outcome.state.too_short() else {
+        return false;
+    };
+    let _ = writeln!(
+        out,
+        "That was too short. A run takes {}, and finding a cause takes at least {}.",
+        clock_time(run),
+        clock_time(needs)
+    );
+    out.push('\n');
+    true
 }
 
 fn never(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
@@ -458,18 +504,16 @@ fn never(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
     out.push('\n');
     table(out, outcome, style);
     out.push('\n');
-    out.push_str("To look further:\n");
+    too_short(out, outcome);
     let _ = writeln!(
         out,
-        "  - search longer: jostle --for {} {}",
-        longer(ctx),
+        "To search longer:\n  jostle --for {} {}",
+        ctx.for_text,
         after_options(ctx.command)
     );
-    out.push_str(
-        "  - run only the test that flakes, so that a failure is not hidden by the rest\n",
-    );
+    out.push_str("It helps to run only the test that flakes, as more runs fit into the time.\n");
     if !ctx.left_out.is_empty() {
-        out.push_str("  - make the conditions that were left out work (see below)\n");
+        out.push_str("Some conditions were left out. See below for how to make them work.\n");
     }
 }
 
@@ -494,7 +538,7 @@ fn always(out: &mut String, outcome: &Outcome, style: &Style) {
     if let Some(first) = first {
         let _ = writeln!(out, "\nWhat it says ({}):", first.exit.describe());
         for line in failure::tail(first.output.as_deref().unwrap_or(""), SHOWN_LINES) {
-            let _ = writeln!(out, "  {}", style.dim(&cut_line(&line)));
+            let _ = writeln!(out, "  {}", style.dim(&cut_line(&line, style.width - 2)));
         }
         if let Some(file) = &first.file {
             let _ = writeln!(out, "The whole output: {}", file.display());
@@ -539,24 +583,46 @@ fn totals(outcome: &Outcome) -> (usize, usize) {
     (failed, outcome.state.records.len())
 }
 
-/// A longer search than this one, for the hint.
-fn longer(ctx: &Context) -> String {
-    ctx.for_text.clone()
-}
-
 fn left_out(out: &mut String, ctx: &Context) {
     if ctx.left_out.is_empty() {
         return;
     }
     out.push_str("\nLeft out, because they do not work here:\n");
     for (condition, why, fix) in ctx.left_out {
-        let _ = writeln!(out, "  {}: {why}. To fix: {fix}.", condition.kind().name());
+        let text = format!("{}: {why}. To fix: {fix}.", condition.kind().name());
+        for (i, line) in wrap(&text, TEXT_WIDTH - 4).iter().enumerate() {
+            let _ = writeln!(out, "{}{line}", if i == 0 { "  " } else { "    " });
+        }
     }
+}
+
+/// Breaks a text at spaces into lines of at most `width` columns. A longer word keeps a line
+/// of its own.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_texts_break_at_spaces() {
+        assert_eq!(wrap("one two three four", 9), ["one two", "three", "four"]);
+        assert_eq!(wrap("a verylongword b", 5), ["a", "verylongword", "b"]);
+        assert_eq!(wrap("fits as it is", 80), ["fits as it is"]);
+        assert!(wrap("", 10).is_empty());
+    }
 
     #[test]
     fn a_p_value_reads_as_a_chance() {

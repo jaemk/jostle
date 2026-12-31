@@ -60,6 +60,20 @@ pub fn answer(outcome: &Outcome, ctx: &Context) -> Value {
             .collect(),
         _ => Vec::new(),
     };
+    // Only said when no condition was found.
+    let quick = match outcome.verdict {
+        Verdict::Flaky => state.fails_when_quick(),
+        _ => None,
+    }
+    .map(|q| {
+        json!({
+            "failed_when_slowed": q.slowed_failed,
+            "runs_when_slowed": q.slowed_runs,
+            "failed_otherwise": q.other_failed,
+            "runs_otherwise": q.other_runs,
+            "chance": q.p,
+        })
+    });
     let conditions: Vec<Value> = (0..state.rows.len())
         .filter(|r| state.counts(*r).runs > 0)
         .map(|r| {
@@ -120,6 +134,7 @@ pub fn answer(outcome: &Outcome, ctx: &Context) -> Value {
         "elapsed_seconds": state.elapsed.as_secs_f64(),
         "rounds": outcome.rounds,
         "found": found,
+        "less_often_when_slowed": quick,
         "conditions": conditions,
         "failures": groups,
         "left_out": left_out,

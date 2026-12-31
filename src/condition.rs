@@ -363,6 +363,22 @@ impl Condition {
         )
     }
 
+    /// Whether it makes the command slower. The others change what it sees.
+    pub fn slows(&self) -> bool {
+        match self {
+            Condition::Plain | Condition::Offline | Condition::Zone(_) | Condition::Clock(_) => {
+                false
+            }
+            Condition::Cpu(_)
+            | Condition::Cores(_)
+            | Condition::Busy(_)
+            | Condition::Disk(_)
+            | Condition::Net(_)
+            | Condition::Threads(_)
+            | Condition::Together(_) => true,
+        }
+    }
+
     /// The same condition, in words, for a line of the block.
     pub fn describe(&self) -> String {
         match self {
@@ -619,6 +635,21 @@ pub fn clock_time(d: Duration) -> String {
     }
 }
 
+/// A time for `--for`, rounded up to one that a person would write: `20m`, `90m`, `4h`.
+pub fn round_time(d: Duration) -> String {
+    const MINUTES: [u64; 12] = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180];
+    let minutes = d.as_secs().div_ceil(60);
+    let rounded = MINUTES
+        .into_iter()
+        .find(|m| *m >= minutes)
+        .unwrap_or_else(|| minutes.div_ceil(60) * 60);
+    if rounded.is_multiple_of(60) {
+        format!("{}h", rounded / 60)
+    } else {
+        format!("{rounded}m")
+    }
+}
+
 fn trim_decimal(value: f64, unit: &str) -> String {
     let text = format!("{value:.2}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
@@ -757,6 +788,16 @@ mod tests {
         assert_eq!(clock_time(Duration::from_millis(2300)), "2.3s");
         assert_eq!(clock_time(Duration::from_secs(45)), "45s");
         assert!(parse_time("0ms").is_err());
+        for (secs, text) in [
+            (0, "1m"),
+            (900, "15m"),
+            (901, "20m"),
+            (3700, "90m"),
+            (15_000, "5h"),
+        ] {
+            assert_eq!(round_time(Duration::from_secs(secs)), text);
+            assert!(parse_time(text).is_ok());
+        }
     }
 
     #[test]

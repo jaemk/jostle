@@ -58,7 +58,9 @@ To run it under this condition again:
 All outputs: ~/.local/state/jostle/20261231-032600-13273
 
 Left out, because they do not work here:
-  clock: libfaketime is not installed. To fix: install it (apt install faketime, or dnf install libfaketime), or name the library in JOSTLE_LIBFAKETIME.
+  clock: libfaketime is not installed. To fix: install it (apt install
+    faketime, or dnf install libfaketime), or name the library in
+    JOSTLE_LIBFAKETIME.
 ```
 
 The paths show `~/.local/state` where the run had a temporary state directory.
@@ -109,13 +111,17 @@ path of `libfaketime.so.1`.
    when it has at least 3 failures and Fisher's exact test (one-sided) against the plain
    runs gives p below 0.01 divided by the number of conditions tried. The answer prints p
    times the number of conditions (at most 1) as "about 1 in N by luck".
+   A condition that fails every time is found after 4 or 5 rounds. When that takes longer than
+   the search has, jostle says so after the first runs, with the time to give to `--for`.
 4. It then looks closer, within as much time again as the search took (at least 30 s). When
    the condition failed in fewer than half the runs, it tries stronger values (up to
    8 or 16 programs, a doubled TIME three times) until one fails in 8 of 10; otherwise it
    tries milder values. Each value gets as many runs as give 5 failures at the rate seen
    (8 at least, 30 at most). For `disk`, `net`, and `threads` it also tries each kind of
    call alone at the value that failed most often.
-5. If it fails and no condition changes how often, it says it is flaky with no cause found.
+5. If it fails and no condition makes it fail more often, it says it is flaky with no cause
+   found. When it failed less often under the conditions that slow it down (all of them
+   together, p below 0.02), it says so: something may go on before another part is ready.
 
 A run that takes much longer than the plain runs (the limit is 10 times the slowest plain run,
 leaving out a first run that took over 3 times the next, and the condition's expected
