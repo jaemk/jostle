@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::path::PathBuf;
 
-use crate::condition::{Condition, clock_time};
+use crate::condition::{Condition, clock_time, words_time};
 use crate::failure::{self, Group};
 use crate::run::Exit;
 use crate::search::{Counts, Finding, Mark, Narrowing, Outcome, Verdict};
@@ -62,12 +62,25 @@ pub fn shell_quote(arg: &str) -> String {
     }
 }
 
+/// The command as it follows the options of jostle: after `-- ` only when it starts with a
+/// dash.
+pub fn after_options(command: &[String]) -> String {
+    let dash = command.first().is_some_and(|c| c.starts_with('-'));
+    format!("{}{}", if dash { "-- " } else { "" }, command_line(command))
+}
+
 pub fn command_line(command: &[String]) -> String {
     command
         .iter()
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The chance that one of the conditions that were tried would look like this by luck: the
+/// p value times how many there were, at most 1.
+pub fn corrected(p: f64, tried: usize) -> f64 {
+    (p * tried.max(1) as f64).min(1.0)
 }
 
 /// `about 1 in 1300`, for a p value.
@@ -140,12 +153,16 @@ pub fn render(outcome: &Outcome, ctx: &Context, style: &Style) -> String {
             "\nSome runs were stopped for taking too long. They count as neither passed nor\nfailed. `--limit TIME` sets how long a run may take.\n",
         );
     }
-    if let Some(dir) = ctx.saved_in {
+    let unreadable: usize = state.records.iter().map(|r| r.unreadable).sum();
+    if unreadable > 0 {
         let _ = writeln!(
             out,
-            "\nThe output of every run is in {}, named after the condition and the run.",
-            dir.display()
+            "\noffline could not read the address of {}. Those went through.",
+            plural(unreadable, "call", "calls")
         );
+    }
+    if let Some(dir) = ctx.saved_in {
+        let _ = writeln!(out, "\nAll outputs: {}", dir.display());
     }
     left_out(&mut out, ctx);
     out
@@ -177,7 +194,7 @@ fn found(
         "  {:<label_width$}  {}  ({} by luck)",
         row.describe(),
         style.red(&counts_text(&c)),
-        chance(f.p)
+        chance(corrected(f.p, outcome.tried))
     );
     if let Some(n) = outcome.narrowing.iter().find(|n| n.found == f.row) {
         narrowing(out, outcome, n, style);
@@ -190,10 +207,10 @@ fn found(
     out.push_str("To run it under this condition again:\n");
     let _ = writeln!(
         out,
-        "  jostle {}{} -- {}",
+        "  jostle {}{} {}",
         state.rows[target].with_args(),
         match_arg(ctx),
-        command_line(ctx.command)
+        after_options(ctx.command)
     );
     out.push('\n');
 }
@@ -204,17 +221,40 @@ fn match_arg(ctx: &Context) -> String {
 }
 
 /// The row to give to `--with`: the one kind of call that is enough when there is exactly
-/// one, else the mildest value that still fails.
+/// one, else the value that failed most often.
 pub fn reproduce_row(outcome: &Outcome, found: usize) -> usize {
     match outcome.narrowing.iter().find(|n| n.found == found) {
         Some(n) if n.enough.len() == 1 => n.enough[0],
-        Some(n) => n.mildest,
+        Some(n) => n.best,
         None => found,
     }
 }
 
 fn narrowing(out: &mut String, outcome: &Outcome, n: &Narrowing, style: &Style) {
     let state = &outcome.state;
+    if !n.stronger.is_empty() {
+        out.push_str("\nStronger values:\n");
+        let width = n
+            .stronger
+            .iter()
+            .map(|r| state.rows[*r].describe().len())
+            .max()
+            .unwrap_or(0);
+        for r in &n.stronger {
+            let c = state.counts(*r);
+            let note = if *r == n.best {
+                "  <- fails most often"
+            } else {
+                ""
+            };
+            let text = counts_text(&c);
+            let text = if c.failed > 0 { style.red(&text) } else { text };
+            let _ = writeln!(out, "  {:<width$}  {text}{note}", state.rows[*r].describe());
+        }
+        if n.best == n.found {
+            out.push_str("  None of them failed as often, so the value above is the one to use.\n");
+        }
+    }
     if !n.tried.is_empty() {
         out.push_str("\nMilder values, from the mildest:\n");
         let width = n
@@ -239,7 +279,11 @@ fn narrowing(out: &mut String, outcome: &Outcome, n: &Narrowing, style: &Style) 
         }
     }
     if !n.alone.is_empty() {
-        out.push_str("\nEach kind of call alone:\n");
+        let at = state.rows[n.best].conditions[0]
+            .delay()
+            .map(|d| format!(", at {}", words_time(d.time)))
+            .unwrap_or_default();
+        let _ = writeln!(out, "\nEach kind of call alone{at}:");
         let width = n
             .alone
             .iter()
@@ -258,7 +302,7 @@ fn narrowing(out: &mut String, outcome: &Outcome, n: &Narrowing, style: &Style) 
             let _ = writeln!(out, "  {:<width$}  {text}{note}", state.rows[*r].describe());
         }
         if n.enough.is_empty() {
-            out.push_str("  None of them is enough by itself; it takes more than one.\n");
+            out.push_str("  No single one made it fail as often.\n");
         }
     }
 }
@@ -291,7 +335,7 @@ fn failure_detail(out: &mut String, outcome: &Outcome, ctx: &Context, style: &St
         let _ = writeln!(out, "  {}", style.dim(&cut_line(&line)));
     }
     if let Some(file) = file {
-        let _ = writeln!(out, "The whole output of one of them: {}", file.display());
+        let _ = writeln!(out, "One of them in full: {}", file.display());
     }
     other_groups(out, &groups[1..], &failures);
     other_failures(out, outcome, ctx);
@@ -388,14 +432,14 @@ fn flaky(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
     );
     let _ = writeln!(
         out,
-        "  jostle --for {} -- {}   (a longer search)",
+        "  jostle --for {} {}   (a longer search)",
         longer(ctx),
-        command_line(ctx.command)
+        after_options(ctx.command)
     );
     let _ = writeln!(
         out,
-        "  jostle --until-fail -- {}   (stop at the first failure and show it)",
-        command_line(ctx.command)
+        "  jostle --until-fail {}   (stop at the first failure and show it)",
+        after_options(ctx.command)
     );
     failure_detail(out, outcome, ctx, style);
 }
@@ -417,9 +461,9 @@ fn never(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
     out.push_str("To look further:\n");
     let _ = writeln!(
         out,
-        "  - search longer: jostle --for {} -- {}",
+        "  - search longer: jostle --for {} {}",
         longer(ctx),
-        command_line(ctx.command)
+        after_options(ctx.command)
     );
     out.push_str(
         "  - run only the test that flakes, so that a failure is not hidden by the rest\n",
@@ -481,7 +525,7 @@ fn ran(out: &mut String, outcome: &Outcome, ctx: &Context, style: &Style) {
     }
     failure_detail(out, outcome, ctx, style);
     if c.failed + c.other == 0 && c.runs > 0 {
-        out.push_str("\nTo look for a cause, run `jostle -- COMMAND` without --with.\n");
+        out.push_str("\nTo look for a cause, run `jostle COMMAND` without --with.\n");
     }
 }
 
@@ -520,6 +564,16 @@ mod tests {
         assert_eq!(chance(1.0 / 70.0), "about 1 in 70");
         assert_eq!(chance(0.00001), "about 1 in 100,000");
         assert_eq!(chance(0.5), "p = 0.50");
+    }
+
+    #[test]
+    fn dashes_come_before_a_command_only_when_it_starts_with_one() {
+        let c = |s: &[&str]| s.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            after_options(&c(&["cargo", "test", "--all"])),
+            "cargo test --all"
+        );
+        assert_eq!(after_options(&c(&["-x", "a"])), "-- -x a");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::failure;
-use crate::report::{Context, command_line, reproduce_row};
+use crate::report::{Context, after_options, corrected, reproduce_row};
 use crate::run::Exit;
 use crate::search::{Mark, Outcome, Verdict};
 
@@ -42,14 +42,18 @@ pub fn answer(outcome: &Outcome, ctx: &Context) -> Value {
                     "failed": f.failed,
                     "runs": f.runs,
                     "p": f.p,
+                    "chance": corrected(f.p, outcome.tried),
+                    "stronger": narrowing
+                        .map(|n| n.stronger.iter().map(|r| name(*r)).collect::<Vec<_>>()),
+                    "most_often": narrowing.map(|n| name(n.best)),
                     "mildest": narrowing.map(|n| name(n.mildest)),
                     "tried": narrowing.map(|n| n.tried.iter().map(|r| name(*r)).collect::<Vec<_>>()),
                     "enough_alone": narrowing
                         .map(|n| n.enough.iter().map(|r| name(*r)).collect::<Vec<_>>()),
                     "reproduce": format!(
-                        "jostle {} -- {}",
+                        "jostle {} {}",
                         state.rows[reproduce_row(outcome, f.row)].with_args(),
-                        command_line(ctx.command)
+                        after_options(ctx.command)
                     ),
                 })
             })

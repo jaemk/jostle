@@ -59,7 +59,7 @@ pub fn check(kind: Kind) -> Status {
             } else {
                 Status::not(
                     "libfaketime is not installed",
-                    "install it (apt install faketime, or dnf install libfaketime)",
+                    "install it (apt install faketime, or dnf install libfaketime), or name the library in JOSTLE_LIBFAKETIME",
                 )
             }
         }
@@ -190,7 +190,17 @@ fn probe_seccomp() -> (Status, bool) {
 }
 
 /// The library that `clock` loads into the command.
+///
+/// `JOSTLE_LIBFAKETIME` names one that is somewhere else than usual.
 pub fn faketime_library() -> Option<PathBuf> {
+    find_faketime(std::env::var_os("JOSTLE_LIBFAKETIME"))
+}
+
+fn find_faketime(named: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(path) = named.filter(|p| !p.is_empty()) {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
     [
         "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1",
         "/usr/lib/aarch64-linux-gnu/faketime/libfaketime.so.1",
@@ -206,6 +216,17 @@ pub fn faketime_library() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_that_is_named_is_the_one_used_when_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("libfaketime.so.1");
+        std::fs::write(&lib, "").unwrap();
+        assert_eq!(find_faketime(Some(lib.clone().into())), Some(lib));
+        // A name that points nowhere is not replaced by one of the usual places.
+        let missing = dir.path().join("nothing.so");
+        assert_eq!(find_faketime(Some(missing.into())), None);
+    }
 
     #[test]
     fn plain_and_the_cpu_conditions_always_work() {

@@ -427,6 +427,26 @@ impl Condition {
         }
     }
 
+    /// Stronger values of a condition that has a strength, the least strong first.
+    pub fn stronger(&self) -> Vec<Condition> {
+        match self {
+            Condition::Cpu(p) => [10, 5]
+                .into_iter()
+                .filter(|v| v < p)
+                .map(Condition::Cpu)
+                .collect(),
+            Condition::Busy(n) => [8, 16]
+                .into_iter()
+                .filter(|v| v > n)
+                .map(Condition::Busy)
+                .collect(),
+            Condition::Disk(d) | Condition::Net(d) | Condition::Threads(d) => {
+                (1..=3).map(|k| self.with_time(d.time * (1 << k))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Milder values of a condition that has a strength, the mildest first.
     pub fn milder(&self) -> Vec<Condition> {
         match self {

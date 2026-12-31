@@ -19,8 +19,13 @@ const FIRST_PLAIN: usize = 3;
 const MIN_FAILURES: usize = 3;
 /// Its p value, before it is divided by the number of conditions that are tried.
 const SIGNIFICANCE: f64 = 0.01;
-/// The runs of each value that the narrowing tries.
-const NARROW_RUNS: usize = 8;
+/// The least and the most runs of each value that the closer look tries.
+const LEAST_RUNS: usize = 8;
+const MOST_RUNS: usize = 30;
+/// A stronger value is strong enough when it fails in this share of its runs.
+const STRONG_ENOUGH: f64 = 0.8;
+/// The closer look takes at least this long.
+const LEAST_LOOK: Duration = Duration::from_secs(30);
 /// A run is never stopped for being slow before this long.
 const LEAST_LIMIT: Duration = Duration::from_secs(30);
 /// How many times as long as the slowest plain run a run may take.
@@ -131,6 +136,8 @@ pub struct Record {
     pub mark: Mark,
     pub exit: Exit,
     pub time: Duration,
+    /// Calls whose address `offline` could not read, which went through.
+    pub unreadable: usize,
     /// Kept for failures only.
     pub output: Option<String>,
     pub file: Option<PathBuf>,
@@ -233,10 +240,17 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Narrowing {
     pub found: usize,
-    /// Milder values, in the order that they were tried.
+    /// Stronger values, in the order that they were tried. Only when it failed in less than
+    /// half of its runs.
+    pub stronger: Vec<usize>,
+    /// Milder values, in the order that they were tried. Only when it failed in half of its
+    /// runs or more.
     pub tried: Vec<usize>,
     /// The mildest value that still fails about as often: the found row itself if none does.
     pub mildest: usize,
+    /// The value that failed most often, the found one or a stronger one. The kinds of call
+    /// were tried at it.
+    pub best: usize,
     /// Each kind of call alone, in the order that they were tried.
     pub alone: Vec<usize>,
     /// The kinds of call that are enough by themselves.
@@ -249,6 +263,8 @@ pub struct Outcome {
     pub narrowing: Vec<Narrowing>,
     pub interrupted: bool,
     pub rounds: usize,
+    /// How many conditions were tried against plain runs.
+    pub tried: usize,
     /// How long the search took, without the narrowing.
     pub search_time: Duration,
 }
@@ -397,7 +413,7 @@ impl<'a, 'b> Search<'a, 'b> {
             rounds += 1;
             self.tick();
             self.env.observer.round_over(&self.state, rounds);
-            if !self.params.all && !self.findings().is_empty() {
+            if !self.params.all && is_look_round(rounds) && !self.findings().is_empty() {
                 break;
             }
             if self.spent(rounds) {
@@ -425,6 +441,7 @@ impl<'a, 'b> Search<'a, 'b> {
             narrowing,
             interrupted: self.interrupted,
             rounds,
+            tried: self.tried(),
             search_time: self.search_end.unwrap_or(self.state.elapsed),
         }
     }
@@ -478,21 +495,36 @@ impl<'a, 'b> Search<'a, 'b> {
 
     /// How long a run of the row is expected to take.
     fn estimate(&self, row: usize) -> Duration {
-        let mean = |row: usize| -> Option<Duration> {
-            let times: Vec<Duration> = self
-                .state
-                .records
-                .iter()
-                .filter(|r| r.row == row && r.mark != Mark::Slow)
-                .map(|r| r.time)
-                .collect();
-            (!times.is_empty()).then(|| times.iter().sum::<Duration>() / times.len() as u32)
-        };
-        mean(row).unwrap_or_else(|| {
-            mean(0)
+        // The median: the first run of a test program can include a build.
+        let typical = |row: usize| -> Option<Duration> { median(&mut self.times(row)) };
+        typical(row).unwrap_or_else(|| {
+            typical(0)
                 .unwrap_or_default()
                 .mul_f64(self.state.rows[row].slowdown(self.params.cpus))
         })
+    }
+
+    /// The times of the runs of a row that were not stopped, in the order that they ran.
+    fn times(&self, row: usize) -> Vec<Duration> {
+        self.state
+            .records
+            .iter()
+            .filter(|r| r.row == row && r.mark != Mark::Slow)
+            .map(|r| r.time)
+            .collect()
+    }
+
+    /// The slowest plain run, without the first when that took more than three times as long
+    /// as the next slowest.
+    fn slowest_plain(&self) -> Option<Duration> {
+        let times = self.times(0);
+        let (first, rest) = times.split_first()?;
+        let next = rest.iter().max().copied();
+        match next {
+            Some(next) if *first > next * 3 => Some(next),
+            Some(next) => Some(next.max(*first)),
+            None => Some(*first),
+        }
     }
 
     /// When a run is stopped for taking too long.
@@ -500,14 +532,7 @@ impl<'a, 'b> Search<'a, 'b> {
         if let Some(limit) = self.params.limit {
             return limit;
         }
-        let slowest = self
-            .state
-            .records
-            .iter()
-            .filter(|r| r.row == 0 && r.mark != Mark::Slow)
-            .map(|r| r.time)
-            .max();
-        match (slowest, self.state.budget) {
+        match (self.slowest_plain(), self.state.budget) {
             (Some(s), _) => {
                 let scaled =
                     s.mul_f64(LIMIT_FACTOR * self.state.rows[row].slowdown(self.params.cpus));
@@ -544,6 +569,7 @@ impl<'a, 'b> Search<'a, 'b> {
             mark,
             exit: result.exit,
             time: result.time,
+            unreadable: result.unreadable,
             output,
             file,
         });
@@ -600,10 +626,10 @@ impl<'a, 'b> Search<'a, 'b> {
         row
     }
 
-    /// Narrows each finding, within half as much time again as the search took.
+    /// Narrows each finding, within as much time again as the search took, and at least 30 seconds.
     fn narrow_all(&mut self, findings: &[Finding]) -> Result<Vec<Narrowing>, StartError> {
         let began = self.state.elapsed;
-        let until = began + began / 2;
+        let until = began + began.max(LEAST_LOOK);
         self.phase(Phase::Narrowing);
         let mut out = Vec::new();
         for finding in findings {
@@ -622,50 +648,95 @@ impl<'a, 'b> Search<'a, 'b> {
 
     fn narrow(&mut self, found: usize, until: Duration) -> Result<Narrowing, StartError> {
         let condition = self.state.rows[found].conditions[0].clone();
-        let c = self.state.counts(found);
-        let rate = c.failed as f64 / (c.passed + c.failed).max(1) as f64;
-        // Half as often as the found value did, over the runs that each value gets.
-        let need = ((rate / 2.0 * NARROW_RUNS as f64).ceil() as usize).max(1);
+        let rate = self.rate(found);
         let mut narrowing = Narrowing {
             found,
+            stronger: Vec::new(),
             tried: Vec::new(),
             mildest: found,
+            best: found,
             alone: Vec::new(),
             enough: Vec::new(),
         };
-        for milder in condition.milder() {
-            if self.interrupted || self.clock_now() >= until {
-                return Ok(narrowing);
+        if rate < 0.5 {
+            // Luck could have made it fail. A stronger value shows whether it does.
+            for stronger in condition.stronger() {
+                if self.interrupted || self.clock_now() >= until {
+                    return Ok(narrowing);
+                }
+                let row = self.add_row(stronger);
+                narrowing.stronger.push(row);
+                for _ in 0..runs_for(rate) {
+                    if self.interrupted || self.clock_now() >= until {
+                        break;
+                    }
+                    if self.run_one(row)?.is_none() || self.strong_enough(row) {
+                        break;
+                    }
+                }
+                if self.fails_more_often(row, narrowing.best) {
+                    narrowing.best = row;
+                }
+                if self.strong_enough(row) {
+                    break;
+                }
             }
-            let row = self.add_row(milder);
-            narrowing.tried.push(row);
-            if self.fails_enough(row, need, until)? {
-                narrowing.mildest = row;
-                break;
+        } else {
+            for milder in condition.milder() {
+                if self.interrupted || self.clock_now() >= until {
+                    return Ok(narrowing);
+                }
+                let row = self.add_row(milder);
+                narrowing.tried.push(row);
+                if self.fails_enough(row, rate, until)? {
+                    narrowing.mildest = row;
+                    break;
+                }
             }
         }
-        let base = self.state.rows[narrowing.mildest].conditions[0].clone();
+        let best_rate = self.rate(narrowing.best);
+        let base = self.state.rows[narrowing.best].conditions[0].clone();
         for alone in base.alone() {
             if self.interrupted || self.clock_now() >= until {
                 break;
             }
             let row = self.add_row(alone);
             narrowing.alone.push(row);
-            if self.fails_enough(row, need, until)? {
+            if self.fails_enough(row, best_rate, until)? {
                 narrowing.enough.push(row);
             }
         }
         Ok(narrowing)
     }
 
-    /// Runs the row up to `NARROW_RUNS` times, until it is clear whether it fails `need` times.
-    fn fails_enough(
-        &mut self,
-        row: usize,
-        need: usize,
-        until: Duration,
-    ) -> Result<bool, StartError> {
-        for _ in 0..NARROW_RUNS {
+    /// Whether a row has had the least number of runs. A value that the time ran out on after a
+    /// run or two says nothing about how often it fails.
+    fn enough_runs(&self, row: usize) -> bool {
+        let c = self.state.counts(row);
+        c.passed + c.failed >= LEAST_RUNS
+    }
+
+    fn fails_more_often(&self, row: usize, than: usize) -> bool {
+        self.enough_runs(row) && self.rate(row) > self.rate(than)
+    }
+
+    fn strong_enough(&self, row: usize) -> bool {
+        self.enough_runs(row) && self.rate(row) >= STRONG_ENOUGH
+    }
+
+    /// The share of the runs of a row that failed.
+    fn rate(&self, row: usize) -> f64 {
+        let c = self.state.counts(row);
+        c.failed as f64 / (c.passed + c.failed).max(1) as f64
+    }
+
+    /// Runs the row, as often as the rate it is compared with calls for, until it is clear
+    /// whether it fails half as often: half of the failures that the rate would give, and 2
+    /// at the least.
+    fn fails_enough(&mut self, row: usize, rate: f64, until: Duration) -> Result<bool, StartError> {
+        let runs = runs_for(rate);
+        let need = ((rate / 2.0 * runs as f64).ceil() as usize).max(2);
+        for _ in 0..runs {
             if self.interrupted || self.clock_now() >= until {
                 break;
             }
@@ -676,12 +747,46 @@ impl<'a, 'b> Search<'a, 'b> {
             if c.failed >= need {
                 return Ok(true);
             }
-            if c.failed + NARROW_RUNS.saturating_sub(c.runs) < need {
+            if c.failed + runs.saturating_sub(c.runs) < need {
                 return Ok(false);
             }
         }
         Ok(self.state.counts(row).failed >= need)
     }
+}
+
+/// Whether the search looks for a finding after this round: after rounds 3, 4, 5, 7, 10, 14,
+/// 20 and so on, each about 1.4 times the one before. Looking after every round would find
+/// something by luck sooner or later.
+pub fn is_look_round(round: usize) -> bool {
+    let mut look = 3;
+    while look < round {
+        look = if look < 5 {
+            look + 1
+        } else {
+            (look * 7).div_ceil(5)
+        };
+    }
+    look == round
+}
+
+/// The middle one of the times, the mean of the two middle ones when there is an even number.
+fn median(times: &mut [Duration]) -> Option<Duration> {
+    times.sort();
+    let n = times.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(times[n / 2]),
+        _ => Some((times[n / 2 - 1] + times[n / 2]) / 2),
+    }
+}
+
+/// The runs that a value gets, so that the rate it is compared with would give 5 failures.
+fn runs_for(rate: f64) -> usize {
+    if rate <= 0.0 {
+        return MOST_RUNS;
+    }
+    ((5.0 / rate).ceil() as usize).clamp(LEAST_RUNS, MOST_RUNS)
 }
 
 /// The last `max` bytes of a text, from the start of a character.
@@ -843,7 +948,8 @@ mod tests {
         });
         let n = &o.narrowing[0];
         let enough: Vec<String> = n.enough.iter().map(|r| o.state.rows[*r].name()).collect();
-        assert_eq!(enough, ["net:connect=1.25ms"]);
+        // The kinds are tried at the value that failed most often, which is the found one.
+        assert_eq!(enough, ["net:connect=20ms"]);
         assert_eq!(n.alone.len(), 5);
     }
 
@@ -870,7 +976,29 @@ mod tests {
         });
         let text = answer_text(&o);
         assert!(text.contains("Each kind of call alone"), "{text}");
-        assert!(text.contains("None of them is enough by itself"), "{text}");
+        assert!(
+            text.contains("No single one made it fail as often."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Each kind of call alone, at 20 ms:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_answer_says_when_offline_could_not_read_addresses() {
+        let p = params(minutes(5), &["cpu", "zone"]);
+        let (mut o, _) = go(&p, 1.0, |c, _| c.contains(&Condition::Cpu(20)));
+        let text = answer_text(&o);
+        assert!(!text.contains("could not read"), "{text}");
+        o.state.records[0].unreadable = 2;
+        o.state.records[1].unreadable = 1;
+        let text = answer_text(&o);
+        assert!(
+            text.contains("offline could not read the address of 3 calls. Those went through."),
+            "{text}"
+        );
     }
 
     #[test]
@@ -887,7 +1015,11 @@ mod tests {
         });
         let text = answer_text(&o);
         assert!(text.contains("enough by itself"), "{text}");
-        assert!(!text.contains("None of them is enough"), "{text}");
+        assert!(!text.contains("No single one"), "{text}");
+        assert!(
+            text.contains("jostle --with net:connect=20ms prog"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1148,6 +1280,234 @@ mod tests {
         // 10 times 20 s, and 10 times that again for a tenth of a CPU.
         assert_eq!(s.limit_for(0), Duration::from_secs(200));
         assert_eq!(s.limit_for(1), Duration::from_secs(2000));
+    }
+
+    fn go_seeded<F: FnMut(&[Condition], f64) -> bool>(
+        params: &Params,
+        seed: u64,
+        behavior: F,
+    ) -> Outcome {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let mut fake = Fake {
+            clock: clock.clone(),
+            rng: Rng::new(seed),
+            seconds: 0.01,
+            behavior,
+            runs: 0,
+            log: Vec::new(),
+        };
+        let fake_clock = FakeClock(clock);
+        let mut rng = Rng::new(seed.wrapping_mul(7919).wrapping_add(13));
+        let mut observer = NoObserver;
+        let mut env = Env {
+            runner: &mut fake,
+            clock: &fake_clock,
+            rng: &mut rng,
+            observer: &mut observer,
+        };
+        search(params, &mut env).unwrap()
+    }
+
+    #[test]
+    fn the_search_looks_after_rounds_that_are_about_1_4_times_apart() {
+        let looks: Vec<usize> = (1..=60).filter(|r| is_look_round(*r)).collect();
+        assert_eq!(looks, [3, 4, 5, 7, 10, 14, 20, 28, 40, 56]);
+    }
+
+    #[test]
+    fn a_program_that_fails_at_random_is_rarely_given_a_cause() {
+        let names = [
+            "cpu", "cores", "busy", "disk", "net", "threads", "offline", "together", "zone",
+        ];
+        let mut p = params(Budget::Times(100), &names);
+        p.narrow = false;
+        let mut found = 0;
+        for seed in 1..=200 {
+            let o = go_seeded(&p, seed, |_, r| r < 0.25);
+            if matches!(o.verdict, Verdict::Found(_)) {
+                found += 1;
+            }
+        }
+        // Looking after every round found a cause in 7 of these 200, looking as the spec says
+        // in 1. The bound of 6% is the spec's; 2% is what tells the two ways apart.
+        assert!(
+            found * 100 < 2 * 200,
+            "{found} of 200 searches found a cause"
+        );
+    }
+
+    #[test]
+    fn a_real_cause_is_still_found_with_looks_only_at_some_rounds() {
+        let p = params(Budget::Times(100), &["cpu", "disk", "zone"]);
+        for seed in 1..=20 {
+            let o = go_seeded(&p, seed, |c, r| c.contains(&Condition::Cpu(20)) && r < 0.5);
+            assert_eq!(found_names(&o), ["cpu=20"], "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn the_chance_is_the_p_value_times_the_conditions_and_at_most_one() {
+        use crate::report::corrected;
+        assert!((corrected(0.001, 9) - 0.009).abs() < 1e-12);
+        assert_eq!(corrected(0.5, 9), 1.0);
+        assert_eq!(corrected(0.01, 0), 0.01);
+    }
+
+    #[test]
+    fn a_rare_failure_is_tried_at_stronger_values_and_the_best_is_used() {
+        // Fails now and then at 5 ms, mostly at 10 ms, and always from 20 ms.
+        let mut p = params(minutes(30), &["threads", "zone"]);
+        p.all = true;
+        let (o, _) = go(&p, 0.5, |c, r| {
+            c.iter().any(|c| match c {
+                Condition::Threads(d) if d.call.is_none() => {
+                    let ms = d.time.as_secs_f64() * 1000.0;
+                    r < if ms < 6.0 {
+                        0.3
+                    } else if ms < 15.0 {
+                        0.6
+                    } else {
+                        1.0
+                    }
+                }
+                _ => false,
+            })
+        });
+        let n = &o.narrowing[0];
+        let stronger: Vec<String> = n.stronger.iter().map(|r| o.state.rows[*r].name()).collect();
+        assert_eq!(stronger, ["threads=10ms", "threads=20ms"]);
+        assert_eq!(o.state.rows[n.best].name(), "threads=20ms");
+        assert!(
+            n.tried.is_empty(),
+            "milder values are for rates of half or more"
+        );
+        let alone_at: Vec<String> = n.alone.iter().map(|r| o.state.rows[*r].name()).collect();
+        assert!(
+            alone_at.iter().all(|a| a.ends_with("=20ms")),
+            "{alone_at:?}"
+        );
+        let text = answer_text(&o);
+        assert!(text.contains("Stronger values:"), "{text}");
+        assert!(text.contains("<- fails most often"), "{text}");
+        assert!(
+            text.contains("Each kind of call alone, at 20 ms:"),
+            "{text}"
+        );
+        assert!(!text.contains("Milder values"), "{text}");
+    }
+
+    #[test]
+    fn a_failure_that_is_common_is_tried_at_milder_values_only() {
+        let mut p = params(minutes(30), &["cpu=20", "zone"]);
+        p.all = true;
+        let (o, _) = go(&p, 1.0, |c, _| {
+            c.iter().any(|c| matches!(c, Condition::Cpu(n) if *n <= 40))
+        });
+        let n = &o.narrowing[0];
+        assert!(n.stronger.is_empty());
+        assert!(!n.tried.is_empty());
+    }
+
+    #[test]
+    fn each_value_gets_enough_runs_for_the_rate_between_8_and_30() {
+        assert_eq!(runs_for(1.0), 8);
+        assert_eq!(runs_for(0.5), 10);
+        assert_eq!(runs_for(0.2), 25);
+        assert_eq!(runs_for(0.05), 30);
+        assert_eq!(runs_for(0.0), 30);
+    }
+
+    fn timed(row: usize, n: usize, secs: u64) -> Record {
+        Record {
+            row,
+            n,
+            mark: Mark::Pass,
+            exit: Exit::Code(0),
+            time: Duration::from_secs(secs),
+            unreadable: 0,
+            output: None,
+            file: None,
+        }
+    }
+
+    fn search_with_plain_times(times: &[u64], f: impl FnOnce(&mut Search)) {
+        let p = params(minutes(30), &["cpu=10", "zone"]);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let mut fake = Fake {
+            clock: clock.clone(),
+            rng: Rng::new(1),
+            seconds: 1.0,
+            behavior: |_: &[Condition], _| false,
+            runs: 0,
+            log: Vec::new(),
+        };
+        let fake_clock = FakeClock(clock);
+        let mut rng = Rng::new(1);
+        let mut observer = NoObserver;
+        let mut env = Env {
+            runner: &mut fake,
+            clock: &fake_clock,
+            rng: &mut rng,
+            observer: &mut observer,
+        };
+        let rows = vec![
+            Row::plain(),
+            Row {
+                conditions: vec![Condition::Cpu(10)],
+            },
+        ];
+        let mut s = Search::new(&p, &mut env, rows, p.budget);
+        for (i, t) in times.iter().enumerate() {
+            s.state.records.push(timed(0, i + 1, *t));
+        }
+        f(&mut s);
+    }
+
+    #[test]
+    fn a_value_with_fewer_than_8_runs_is_not_the_one_that_fails_most_often() {
+        let run = |row: usize, n: usize, failed: bool| Record {
+            mark: if failed { Mark::Fail } else { Mark::Pass },
+            ..timed(row, n, 1)
+        };
+        search_with_plain_times(&[1], |s| {
+            for n in 1..=8 {
+                s.state.records.push(run(0, n, n <= 3));
+            }
+            for n in 1..=7 {
+                s.state.records.push(run(1, n, true));
+            }
+            assert!(!s.fails_more_often(1, 0));
+            assert!(!s.strong_enough(1));
+            s.state.records.push(run(1, 8, true));
+            assert!(s.fails_more_often(1, 0));
+            assert!(s.strong_enough(1));
+        });
+    }
+
+    #[test]
+    fn the_estimate_is_the_median_so_that_a_first_build_does_not_count() {
+        search_with_plain_times(&[600, 4, 5, 6], |s| {
+            assert_eq!(s.estimate(0), Duration::from_millis(5500));
+        });
+        search_with_plain_times(&[600, 4, 5], |s| {
+            assert_eq!(s.estimate(0), Duration::from_secs(5));
+        });
+    }
+
+    #[test]
+    fn the_limit_leaves_out_a_first_run_that_took_over_three_times_the_next() {
+        // 10 times the 20 s run, not the 600 s one.
+        search_with_plain_times(&[600, 20, 12], |s| {
+            assert_eq!(s.limit_for(0), Duration::from_secs(200));
+        });
+        // A first run that is only twice as long counts.
+        search_with_plain_times(&[40, 20, 12], |s| {
+            assert_eq!(s.limit_for(0), Duration::from_secs(400));
+        });
+        // With one run, that one.
+        search_with_plain_times(&[600], |s| {
+            assert_eq!(s.limit_for(0), Duration::from_secs(6000));
+        });
     }
 
     #[test]

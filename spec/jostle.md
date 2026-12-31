@@ -5,9 +5,9 @@ under different conditions, such as little CPU, a slow disk, a slow network, or 
 compares how often it fails, and says which condition makes it fail and how to reproduce that.
 
 ```
-jostle -- cargo test new_moon                 # find what makes it fail
-jostle --with cpu=20 -- cargo test new_moon   # run it under one condition
-jostle --list                                 # the conditions, and which of them work here
+jostle cargo test new_moon                 # find what makes it fail
+jostle --with cpu=20 cargo test new_moon   # run it under one condition
+jostle --list                              # the conditions, and which of them work here
 ```
 
 Linux only, without root, on any kernel since 5.6. It works on any command, whatever it is written in.
@@ -54,18 +54,22 @@ Ctrl-C, which then shows what was found so far.
 
 ### JOSTLE-5
 The options come first and the command after them. `--` between them is only needed when the command
-starts with a dash: `jostle cargo test new_moon` works. A run fails when the command does not exit with 0 or is ended by a signal. With `--match TEXT` only
-those count whose output has the text, and other failures are counted and shown apart. A run that takes
-more than ten times as long as the slowest plain one, times what the condition itself is expected to
-slow it down, and at least 30 seconds, is stopped and counted as `too slow`, which is no failure by
-itself. `--limit TIME` sets that by hand.
+starts with a dash: `jostle cargo test new_moon` works. A run fails when the command does not exit with
+0 or is ended by a signal. With `--match TEXT` only those count whose output has the text, and other
+failures are counted and shown apart. A run that takes more than ten times as long as the slowest plain
+one, times what the condition itself is expected to slow it down, and at least 30 seconds, is stopped
+and counted as `too slow`, which is no failure by itself. The first plain run is left out of that when it
+took over three times as long as the next, as it may have built the program. `--limit TIME` sets the
+limit by hand.
 
 ### JOSTLE-6
 Failures are grouped by what they say: the last lines of the output, with numbers, times, hex numbers,
 paths of temporary files, and colors taken out. The most frequent group is shown in full, up to 20
-lines, the others with their first line and count. All outputs are kept in
-`$XDG_STATE_HOME/jostle/last/` (`~/.local/state` when it is not set), named after the condition and the
-number of the run, and the summary names the file of a failure. The next search replaces them.
+lines, the others with their first line and count. All outputs of a search are kept in a folder of its
+own, `$XDG_STATE_HOME/jostle/DATE-TIME-PID/` (`~/.local/state` when it is not set), named after the
+condition and the number of the run, and the summary names the file of a failure. `last` is a link to the
+newest of these folders. The newest five are kept, and older ones are removed unless their search is
+still running.
 
 ## The search
 
@@ -99,7 +103,8 @@ search took, and at least 30 seconds:
 
 Each value gets enough runs that the rate it is compared with would give 5 failures, at least 8 and at
 most 30, and stops when it is clear. It counts as failing with half of the expected failures, and with 2
-at the least. All of these values can be given to `--with`.
+at the least. A value that got fewer than 8 runs before the time was over is shown, but is never the one
+that failed most often. All of these values can be given to `--with`.
 
 ### JOSTLE-10
 The answer is one of these, in words, with the counts behind it:

@@ -186,11 +186,10 @@ fn table() -> Vec<(i64, Sys)> {
         (libc::SYS_fdatasync, Sys::Sync),
         (libc::SYS_sync, Sys::Sync),
         (libc::SYS_syncfs, Sys::Sync),
-        (libc::SYS_sync_file_range, Sys::Sync),
-        (libc::SYS_renameat, Sys::Rename),
         (libc::SYS_renameat2, Sys::Rename),
         (libc::SYS_unlinkat, Sys::Remove),
         (libc::SYS_connect, Sys::Connect),
+        (libc::SYS_accept, Sys::Accept),
         (libc::SYS_accept4, Sys::Accept),
         (libc::SYS_sendto, Sys::SendTo),
         (libc::SYS_sendmsg, Sys::SendMsg),
@@ -216,10 +215,15 @@ fn table() -> Vec<(i64, Sys)> {
         (libc::SYS_rename, Sys::Rename),
         (libc::SYS_unlink, Sys::Remove),
         (libc::SYS_rmdir, Sys::Remove),
-        (libc::SYS_accept, Sys::Accept),
+        (libc::SYS_renameat, Sys::Rename),
+        (libc::SYS_sync_file_range, Sys::Sync),
         (libc::SYS_fork, Sys::Clone),
         (libc::SYS_vfork, Sys::Clone),
     ]);
+    // glibc renames with `renameat` there. The libc crate has no name for these two, so the
+    // numbers are those of the kernel's `asm-generic/unistd.h`.
+    #[cfg(target_arch = "aarch64")]
+    t.extend([(38, Sys::Rename), (84, Sys::Sync)]);
     t
 }
 
@@ -1021,6 +1025,14 @@ mod tests {
         assert_eq!(run(&prog, &data), NOTIFY);
         data.arch ^= 1;
         assert_eq!(run(&prog, &data), ALLOW);
+    }
+
+    #[test]
+    fn net_holds_back_both_accept_calls_on_every_architecture() {
+        let prog = program(&plan(&["net"]), CTL);
+        for nr in [libc::SYS_accept, libc::SYS_accept4] {
+            assert_eq!(run(&prog, &call(nr, [0; 6])), NOTIFY, "syscall {nr}");
+        }
     }
 
     #[test]

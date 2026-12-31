@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::condition::clock_time;
-use crate::search::{Budget, Mark, Phase, State};
+use crate::condition::{Condition, clock_time};
+use crate::search::{Budget, Mark, Phase, Row, State};
 
 /// The narrowest width that the block is made for.
 pub const MIN_WIDTH: usize = 60;
 /// The least room for the marks of a row, which a long label does not take.
 const LEAST_MARKS: usize = 10;
+/// The room kept for `12 of 12 failed`, so that the marks do not move when the counts grow.
+const SUFFIX_ROOM: usize = 15;
 const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,35 @@ pub struct View {
     pub rounds: usize,
     /// How long the runs before this moment took, for when the block is drawn once.
     pub elapsed: Duration,
+    /// The width of the longest label that a row can get later, so that the columns stay
+    /// where they are when a row is added.
+    pub reserve: usize,
+}
+
+/// The longest label of the rows that the closer look can add for the conditions of a state.
+fn longest_later_label(state: &State) -> usize {
+    let label = |c: &Condition| {
+        Row {
+            conditions: vec![c.clone()],
+        }
+        .describe()
+        .chars()
+        .count()
+    };
+    let mut longest = 0;
+    for row in state.rows.iter().filter(|r| r.conditions.len() == 1) {
+        let found = &row.conditions[0];
+        let mut values = found.stronger();
+        values.extend(found.milder());
+        values.push(found.clone());
+        for value in values {
+            longest = longest.max(label(&value));
+            for alone in value.alone() {
+                longest = longest.max(label(&alone));
+            }
+        }
+    }
+    longest
 }
 
 impl View {
@@ -66,6 +97,7 @@ impl View {
             budget: state.budget,
             rounds,
             elapsed: state.elapsed,
+            reserve: longest_later_label(state),
         }
     }
 }
@@ -173,13 +205,15 @@ pub fn draw(
         .flatten()
         .map(|r| view.rows[*r].label.chars().count())
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(view.reserve);
     let suffix_width = shown
         .iter()
         .flatten()
         .map(|r| suffix(&view.rows[*r]).len())
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(SUFFIX_ROOM);
     let label_room = width - 2 - 1 - 1 - suffix_width - LEAST_MARKS;
     let label_width = longest.min(label_room);
     let marks_width = width - 1 - 2 - label_width - 1 - 1 - suffix_width;
@@ -276,7 +310,7 @@ fn footer(view: &View, real_elapsed: Duration) -> Vec<String> {
         (_, Phase::Plain) => "First it runs as it is, to see that it can pass.".to_string(),
         (_, Phase::Rounds) => "Each round: every condition once, then as it is.".to_string(),
         (_, Phase::Narrowing) => {
-            "Found one. Looking for the mildest value that still fails.".to_string()
+            "Found one. Trying other values of it to see how sure it is.".to_string()
         }
     };
     let time = match (view.mode, view.budget, view.phase) {
@@ -507,6 +541,7 @@ mod tests {
             budget: Budget::Time(Duration::from_secs(300)),
             rounds: 2,
             elapsed: Duration::from_secs(72),
+            reserve: 0,
         }
     }
 
@@ -565,10 +600,41 @@ mod tests {
             "{line:?}"
         );
         // Two spaces, the label, the marks in the room that is left, and the counts.
-        assert_eq!(line.chars().count(), 2 + 26 + 1 + 15 + 1 + 14);
+        assert_eq!(line.chars().count(), 2 + 26 + 1 + 14 + 1 + 14);
         // The last marks are the ones that stay.
         let wide = text(&draw(&v, Duration::ZERO, 120, 40, 0, false));
         assert!(!wide[3].contains(" +"));
+    }
+
+    #[test]
+    fn the_columns_stay_when_a_longer_row_is_added_later() {
+        let state = |rows: Vec<Row>| State {
+            rows,
+            records: Vec::new(),
+            elapsed: Duration::ZERO,
+            budget: Budget::Time(Duration::from_secs(60)),
+            phase: Phase::Rounds,
+        };
+        let conditions = |names: &[&str]| -> Vec<Row> {
+            let mut rows = vec![Row::plain()];
+            rows.extend(names.iter().map(|n| Row {
+                conditions: vec![Condition::parse(n).unwrap()],
+            }));
+            rows
+        };
+        let before = state(conditions(&["threads=5ms", "zone"]));
+        let mut after = before.clone();
+        after.rows.push(Row {
+            conditions: vec![Condition::parse("threads:start=40ms").unwrap()],
+        });
+        let draw_state = |s: &State| {
+            let v = View::from_state(s, "prog", Mode::Search, None, 0);
+            text(&draw(&v, Duration::ZERO, 100, 40, 0, false))
+        };
+        let (a, b) = (draw_state(&before), draw_state(&after));
+        let marks_column = |line: &str| line.find("not run yet").unwrap();
+        assert_eq!(marks_column(&a[2]), marks_column(&b[2]));
+        assert_eq!(marks_column(&a[3]), marks_column(&b[3]));
     }
 
     #[test]

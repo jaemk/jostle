@@ -17,16 +17,19 @@ use jostle::watch::{self, Display, Keeper, Watch};
 
 const EXAMPLES: &str = "\
 Examples:
-  jostle -- cargo test new_moon                 find what makes it fail
-  jostle --with cpu=20 -- cargo test new_moon   run it under one condition
-  jostle --list                                 the conditions, and which work here";
+  jostle cargo test new_moon                 find what makes it fail
+  jostle --with cpu=20 cargo test new_moon   run it under one condition
+  jostle --list                              the conditions, and which work here
+
+The options come first. Use -- before a command that starts with a dash.
+Build the program first, so that the first run does not include the build.";
 
 #[derive(Parser)]
 #[command(
     name = "jostle",
     version,
     about = "Finds out why a test is flaky: runs a command many times as it is and under\nconditions such as little CPU, a slow disk, or no network, compares how often it\nfails, and says which condition makes it fail.",
-    override_usage = "jostle [OPTIONS] -- COMMAND [ARGS]...",
+    override_usage = "jostle [OPTIONS] COMMAND [ARGS]...",
     after_help = EXAMPLES,
     max_term_width = 100
 )]
@@ -64,8 +67,8 @@ struct Cli {
     /// When to use color
     #[arg(long, value_enum, default_value_t = When::Auto, value_name = "WHEN")]
     color: When,
-    /// The command to run, after --
-    #[arg(last = true, value_name = "COMMAND")]
+    /// The command to run and its arguments
+    #[arg(trailing_var_arg = true, value_name = "COMMAND")]
     command: Vec<String>,
 }
 
@@ -104,7 +107,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     }
     if cli.command.is_empty() {
         return Err(
-            "give the command to run after --, as in: jostle -- cargo test (see `jostle --help`)"
+            "give the command to run after the options, as in: jostle cargo test (see `jostle --help`)"
                 .to_string(),
         );
     }
@@ -123,7 +126,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     } else {
         Display::Lines
     };
-    let keeper = Keeper::new(watch::last_dir());
+    let keeper = Keeper::new(watch::state_dir());
     let mode = if with_mode { Mode::With } else { Mode::Search };
     let mut watch = Watch::new(keeper, display, command_text.clone(), mode, color_err);
     if terminal {
@@ -147,12 +150,6 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
     } else {
         let (conditions, left) = conditions_to_try(&cli)?;
         left_out = left;
-        for (condition, why, fix) in &left_out {
-            eprintln!(
-                "jostle: leaving out {}: {why}. To fix: {fix}.",
-                condition.kind().name()
-            );
-        }
         let all_row = Row {
             conditions: conditions.clone(),
         };
@@ -421,6 +418,7 @@ fn list(color: bool) -> String {
     let mut out = String::from(
         "Conditions. A search tries each one that works here; --with NAME or NAME=VALUE runs\nthe command under it. A value that is left out is the default.\n\n",
     );
+    let mut broken = 0;
     for kind in Kind::ALL {
         let name = if kind.value_name().is_empty() {
             kind.name().to_string()
@@ -436,18 +434,13 @@ fn list(color: bool) -> String {
             }
         };
         out.push_str(&format!("  {name:<16}{}{default}\n", kind.summary()));
-        match available::check(kind) {
-            Status::Works => {
-                out.push_str(&format!("  {:<16}{}\n", "", paint("32", "works here")));
-            }
-            Status::Not { why, fix } => {
-                out.push_str(&format!(
-                    "  {:<16}{}\n  {:<16}to fix: {fix}\n",
-                    "",
-                    paint("31", &format!("does not work here: {why}")),
-                    ""
-                ));
-            }
+        if let Status::Not { why, fix } = available::check(kind) {
+            broken += 1;
+            out.push_str(&format!(
+                "  {:<16}{}\n",
+                "",
+                paint("31", &format!("does not work here: {why}. To fix: {fix}."))
+            ));
         }
     }
     out.push_str(
@@ -464,5 +457,11 @@ fn list(color: bool) -> String {
             calls.join(", ")
         ));
     }
+    out.push('\n');
+    out.push_str(if broken == 0 {
+        "All of them work here.\n"
+    } else {
+        "All others work here.\n"
+    });
     out
 }
